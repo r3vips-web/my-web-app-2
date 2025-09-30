@@ -1,0 +1,533 @@
+# Fullstack webová aplikace — React (frontend) + Express + SQLite (backend)
+
+Tento dokument obsahuje kompletní zdrojový kód pro aplikaci, která: nahrává CSV, zobrazuje data v tabulce, umožňuje přidávat / upravovat poznámky u řádků a má jednoduché přihlášení (JWT). Nasaditelná na Railway (backend) a Vercel (frontend) — nebo oboje na Railway.
+
+> **Poznámka:** Kód je připravený jako výchozí šablona. Po nahrání do GitHub repozitáře jej můžeš propojit s Railway a Vercel.
+
+---
+
+## Struktura projektu
+
+```
+my-web-app/
+├─ backend/
+│  ├─ package.json
+│  ├─ index.js
+│  ├─ db.js
+│  ├─ auth.js
+│  ├─ routes/
+│  │  ├─ authRoutes.js
+│  │  ├─ csvRoutes.js
+│  │  └─ rowsRoutes.js
+│  └─ uploads/   (dočasné nahrané CSV)
+└─ frontend/
+   ├─ package.json
+   ├─ vite.config.js
+   └─ src/
+      ├─ main.jsx
+      ├─ App.jsx
+      ├─ api.js
+      ├─ pages/
+      │  ├─ Login.jsx
+      │  ├─ Dashboard.jsx
+      │  └─ UploadCSV.jsx
+      └─ components/
+         ├─ DataTable.jsx
+         └─ ProtectedRoute.jsx
+```
+
+---
+
+## Backend
+
+### backend/package.json
+
+```json
+{
+  "name": "my-web-app-backend",
+  "version": "1.0.0",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js",
+    "dev": "nodemon index.js"
+  },
+  "dependencies": {
+    "better-sqlite3": "^8.5.0",
+    "cors": "^2.8.5",
+    "csv-parse": "^5.0.0",
+    "express": "^4.18.2",
+    "jsonwebtoken": "^9.0.0",
+    "multer": "^1.4.5-lts.1",
+    "bcryptjs": "^2.4.3"
+  }
+}
+```
+
+### backend/db.js
+
+```js
+const Database = require('better-sqlite3');
+const db = new Database('./data.sqlite');
+
+// Create tables if not exist
+db.exec(`
+CREATE TABLE IF NOT EXISTS users (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  username TEXT UNIQUE,
+  password TEXT
+);
+
+CREATE TABLE IF NOT EXISTS rows (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  data JSON,
+  note TEXT,
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+`);
+
+module.exports = db;
+```
+
+### backend/auth.js
+
+```js
+const jwt = require('jsonwebtoken');
+const SECRET = process.env.JWT_SECRET || 'change_this_secret';
+
+function generateToken(user){
+  return jwt.sign({ id: user.id, username: user.username }, SECRET, { expiresIn: '7d' });
+}
+
+function authenticateToken(req, res, next){
+  const auth = req.headers['authorization'];
+  if(!auth) return res.status(401).json({ message: 'Missing token' });
+  const token = auth.split(' ')[1];
+  if(!token) return res.status(401).json({ message: 'Missing token' });
+  try{
+    const payload = jwt.verify(token, SECRET);
+    req.user = payload;
+    next();
+  }catch(err){
+    return res.status(401).json({ message: 'Invalid token' });
+  }
+}
+
+module.exports = { generateToken, authenticateToken };
+```
+
+### backend/routes/authRoutes.js
+
+```js
+const express = require('express');
+const router = express.Router();
+const db = require('../db');
+const bcrypt = require('bcryptjs');
+const { generateToken } = require('../auth');
+
+// register
+router.post('/register', async (req, res) => {
+  const { username, password } = req.body;
+  if(!username || !password) return res.status(400).json({ message: 'Missing' });
+  const hash = await bcrypt.hash(password, 10);
+  try{
+    const stmt = db.prepare('INSERT INTO users (username, password) VALUES (?, ?)');
+    const info = stmt.run(username, hash);
+    const user = { id: info.lastInsertRowid, username };
+    const token = generateToken(user);
+    res.json({ token, user });
+  }catch(err){
+    res.status(400).json({ message: 'User exists' });
+  }
+});
+
+// login
+router.post('/login', async (req, res) => {
+  const { username, password } = req.body;
+  if(!username || !password) return res.status(400).json({ message: 'Missing' });
+  const row = db.prepare('SELECT * FROM users WHERE username = ?').get(username);
+  if(!row) return res.status(400).json({ message: 'Invalid creds' });
+  const ok = await bcrypt.compare(password, row.password);
+  if(!ok) return res.status(400).json({ message: 'Invalid creds' });
+  const user = { id: row.id, username: row.username };
+  const token = generateToken(user);
+  res.json({ token, user });
+});
+
+module.exports = router;
+```
+
+### backend/routes/csvRoutes.js
+
+```js
+const express = require('express');
+const router = express.Router();
+const multer = require('multer');
+const upload = multer({ dest: './uploads' });
+const fs = require('fs');
+const parse = require('csv-parse');
+const db = require('../db');
+const { authenticateToken } = require('../auth');
+
+router.post('/upload', authenticateToken, upload.single('csv'), (req, res) => {
+  if(!req.file) return res.status(400).json({ message: 'No file' });
+  const content = fs.readFileSync(req.file.path);
+  parse(content, { columns: true, skip_empty_lines: true }, (err, records) => {
+    if(err) return res.status(500).json({ message: 'Parse error' });
+    const insert = db.prepare('INSERT INTO rows (data) VALUES (?)');
+    const insertMany = db.transaction((rows) => {
+      for(const r of rows) insert.run(JSON.stringify(r));
+    });
+    insertMany(records);
+    fs.unlinkSync(req.file.path);
+    res.json({ inserted: records.length });
+  });
+});
+
+module.exports = router;
+```
+
+### backend/routes/rowsRoutes.js
+
+```js
+const express = require('express');
+const router = express.Router();
+const db = require('../db');
+const { authenticateToken } = require('../auth');
+
+// get rows, optional query ?q=search
+router.get('/', authenticateToken, (req,res) =>{
+  const q = req.query.q || '';
+  let rows;
+  if(q){
+    // simple search in JSON text
+    rows = db.prepare("SELECT id, data, note, created_at FROM rows WHERE data LIKE ? OR note LIKE ? ORDER BY id DESC").all(`%${q}%`,`%${q}%`);
+  } else {
+    rows = db.prepare('SELECT id, data, note, created_at FROM rows ORDER BY id DESC').all();
+  }
+  rows = rows.map(r => ({ ...r, data: JSON.parse(r.data) }));
+  res.json(rows);
+});
+
+// update note
+router.put('/:id/note', authenticateToken, (req, res) =>{
+  const id = req.params.id;
+  const note = req.body.note || '';
+  const stmt = db.prepare('UPDATE rows SET note = ? WHERE id = ?');
+  const info = stmt.run(note, id);
+  res.json({ changed: info.changes });
+});
+
+module.exports = router;
+```
+
+### backend/index.js
+
+```js
+const express = require('express');
+const app = express();
+const cors = require('cors');
+const authRoutes = require('./routes/authRoutes');
+const csvRoutes = require('./routes/csvRoutes');
+const rowsRoutes = require('./routes/rowsRoutes');
+
+app.use(cors());
+app.use(express.json());
+
+app.use('/api/auth', authRoutes);
+app.use('/api/csv', csvRoutes);
+app.use('/api/rows', rowsRoutes);
+
+const port = process.env.PORT || 4000;
+app.listen(port, () => console.log('Server listening on', port));
+```
+
+---
+
+## Frontend (Vite + React)
+
+### frontend/package.json
+
+```json
+{
+  "name": "my-web-app-frontend",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "react": "18.2.0",
+    "react-dom": "18.2.0",
+    "react-router-dom": "6.14.1",
+    "axios": "1.4.0"
+  },
+  "devDependencies": {
+    "vite": "5.2.0"
+  }
+}
+```
+
+### frontend/src/main.jsx
+
+```jsx
+import React from 'react'
+import { createRoot } from 'react-dom/client'
+import { BrowserRouter, Routes, Route } from 'react-router-dom'
+import App from './App'
+import Login from './pages/Login'
+import Dashboard from './pages/Dashboard'
+import UploadCSV from './pages/UploadCSV'
+
+createRoot(document.getElementById('root')).render(
+  <React.StrictMode>
+    <BrowserRouter>
+      <Routes>
+        <Route path="/login" element={<Login/>} />
+        <Route path="/" element={<App/>}>
+          <Route index element={<Dashboard/>} />
+          <Route path="upload" element={<UploadCSV/>} />
+        </Route>
+      </Routes>
+    </BrowserRouter>
+  </React.StrictMode>
+)
+```
+
+### frontend/src/App.jsx
+
+```jsx
+import React from 'react'
+import { Outlet, Link, useNavigate } from 'react-router-dom'
+
+export default function App(){
+  const navigate = useNavigate();
+  const token = localStorage.getItem('token');
+  function logout(){
+    localStorage.removeItem('token');
+    navigate('/login');
+  }
+  return (
+    <div style={{ padding: 20, fontFamily: 'Arial, sans-serif'}}>
+      <header style={{ display: 'flex', gap: 12, marginBottom: 12 }}>
+        <Link to="/">Dashboard</Link>
+        <Link to="/upload">Nahrát CSV</Link>
+        {token ? <button onClick={logout}>Logout</button> : <Link to="/login">Login</Link>}
+      </header>
+      <main>
+        <Outlet />
+      </main>
+    </div>
+  )
+}
+```
+
+### frontend/src/api.js
+
+```js
+import axios from 'axios';
+const BASE = import.meta.env.VITE_API_URL || 'http://localhost:4000';
+
+function authHeaders(){
+  const token = localStorage.getItem('token');
+  return token ? { Authorization: `Bearer ${token}` } : {};
+}
+
+export const login = (u,p) => axios.post(BASE + '/api/auth/login', { username: u, password: p });
+export const register = (u,p) => axios.post(BASE + '/api/auth/register', { username: u, password: p });
+export const uploadCSV = (file) => {
+  const fd = new FormData();
+  fd.append('csv', file);
+  return axios.post(BASE + '/api/csv/upload', fd, { headers: { ...authHeaders(), 'Content-Type': 'multipart/form-data' } });
+}
+export const getRows = (q) => axios.get(BASE + '/api/rows', { headers: authHeaders(), params: { q } });
+export const updateNote = (id, note) => axios.put(BASE + `/api/rows/${id}/note`, { note }, { headers: authHeaders() });
+```
+
+### frontend/src/pages/Login.jsx
+
+```jsx
+import React, { useState } from 'react'
+import { useNavigate } from 'react-router-dom'
+import { login } from '../api'
+
+export default function Login(){
+  const [u, setU] = useState('');
+  const [p, setP] = useState('');
+  const [err, setErr] = useState('');
+  const nav = useNavigate();
+
+  async function submit(e){
+    e.preventDefault();
+    try{
+      const res = await login(u,p);
+      localStorage.setItem('token', res.data.token);
+      nav('/');
+    }catch(err){
+      setErr(err.response?.data?.message || 'Chyba');
+    }
+  }
+
+  return (
+    <form onSubmit={submit} style={{ maxWidth: 400 }}>
+      <h2>Přihlášení</h2>
+      <div>
+        <input placeholder="username" value={u} onChange={e=>setU(e.target.value)} />
+      </div>
+      <div>
+        <input placeholder="password" type="password" value={p} onChange={e=>setP(e.target.value)} />
+      </div>
+      <div><button type="submit">Login</button></div>
+      {err && <div style={{ color: 'red'}}>{err}</div>}
+    </form>
+  )
+}
+```
+
+### frontend/src/pages/UploadCSV.jsx
+
+```jsx
+import React, { useState } from 'react'
+import { uploadCSV } from '../api'
+
+export default function UploadCSV(){
+  const [file, setFile] = useState(null);
+  const [msg, setMsg] = useState('');
+  async function submit(e){
+    e.preventDefault();
+    if(!file) return setMsg('Vyber soubor');
+    try{
+      const res = await uploadCSV(file);
+      setMsg(`Nahráno ${res.data.inserted} řádků`);
+    }catch(err){
+      setMsg('Chyba při nahrávání');
+    }
+  }
+  return (
+    <div>
+      <h3>Nahrát CSV</h3>
+      <form onSubmit={submit}>
+        <input type="file" accept=".csv" onChange={e=>setFile(e.target.files[0])} />
+        <button type="submit">Nahrát</button>
+      </form>
+      <div>{msg}</div>
+    </div>
+  )
+}
+```
+
+### frontend/src/components/DataTable.jsx
+
+```jsx
+import React, { useEffect, useState } from 'react'
+import { getRows, updateNote } from '../api'
+
+export default function DataTable(){
+  const [rows, setRows] = useState([]);
+  const [q, setQ] = useState('');
+
+  async function load(){
+    const res = await getRows(q);
+    setRows(res.data);
+  }
+
+  useEffect(()=>{ load() }, []);
+
+  async function saveNote(id, note){
+    await updateNote(id, note);
+    load();
+  }
+
+  return (
+    <div>
+      <div style={{ marginBottom: 10 }}>
+        <input value={q} onChange={e=>setQ(e.target.value)} placeholder="Hledat..." />
+        <button onClick={load}>Vyhledat</button>
+      </div>
+      <table border={1} cellPadding={6} style={{ width: '100%', borderCollapse: 'collapse' }}>
+        <thead>
+          <tr>
+            <th>ID</th>
+            <th>Data (JSON)</th>
+            <th>Poznámka</th>
+            <th>Akce</th>
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map(r=> (
+            <tr key={r.id}>
+              <td>{r.id}</td>
+              <td style={{ maxWidth: 400, overflow: 'auto' }}><pre style={{ whiteSpace: 'pre-wrap' }}>{JSON.stringify(r.data)}</pre></td>
+              <td>
+                <textarea defaultValue={r.note || ''} id={`note-${r.id}`} rows={3} style={{ width: '100%' }} />
+              </td>
+              <td>
+                <button onClick={() => saveNote(r.id, document.getElementById(`note-${r.id}`).value)}>Uložit</button>
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  )
+}
+```
+
+### frontend/src/pages/Dashboard.jsx
+
+```jsx
+import React from 'react'
+import DataTable from '../components/DataTable'
+
+export default function Dashboard(){
+  return (
+    <div>
+      <h2>Dashboard</h2>
+      <DataTable />
+    </div>
+  )
+}
+```
+
+### frontend/index.html (vite)
+
+```html
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>My Web App</title>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.jsx"></script>
+  </body>
+</html>
+```
+
+---
+
+## README & nasazení (stručně)
+
+1. Vytvoř GitHub repo `my-web-app`.
+2. V kořeni repozitáře nahraj složky `backend/` a `frontend/` s obsahem výše.
+3. Commit & push.
+
+### Railway (backend)
+
+* V Railway zvol **GitHub Repo** a vyber repozitář.
+* Jako start command zadej: `cd backend && npm install && npm run start`
+* Nastav `PORT` env var (Railway nastaví sám) a `JWT_SECRET` (doporučeno).
+* Přidej databázi (Postgres) pokud chceš přejít z SQLite na Postgres — já jsem do šablony použil SQLite pro jednoduchost.
+
+### Vercel (frontend)
+
+* Vercel nebo Railway může hostovat i frontend. V Vercel zvol GitHub repo a jako root path vyber `frontend/`.
+* Vercel automaticky zavolá `npm run build` a nasadí.
+* V environment proměnných nastav `VITE_API_URL` na URL backendu (např. `https://your-railway-app.up.railway.app`).
+
+---
+
+
